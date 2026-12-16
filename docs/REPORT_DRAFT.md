@@ -1,11 +1,10 @@
 # CineMatch: A Hybrid Movie and Series Recommender with a Two-Way PostgreSQL–Machine Learning Data Flow
 
-**Course:** CMP307 Database Management Systems, 2025–2026 Fall
+**Course:** CMP307 Database Management Systems, 2026–2027 Fall
 **Project:** Database and Machine Learning Integration: recommendation system scenario
-**Student:** Cemal Safa · 240408026
+**Student:** Cemal Safa Çelik · 240408026
 **Institution:** Biruni University, Faculty of Engineering and Natural Sciences
-**Instructor:** [instructor name]
-**Repository:** [GitHub link] · **Demo video:** [video link]
+**Repository:** https://github.com/CemalSafa/cinematch
 
 ---
 
@@ -318,7 +317,7 @@ Attaching series details to *The Matrix* (a movie) fails with
 
 ---
 
-## 4 Implementation
+## 4 Implementation and Setup
 
 ### 4.1 Loading the data (ETL)
 
@@ -431,11 +430,74 @@ The Streamlit app has five tabs, each built from SQL queries:
 - **Model & metrics:** metric cards and tables, α grid, benchmark, run history and a retrain
   button.
 
-[Screenshots: For you (movies), For you (series) after rating Breaking Bad, Rate, Model & metrics]
+![CineMatch app, For you tab](app_for_you.png)
+
+*Figure 2. The For you tab for User 1: ten movie recommendations with predicted rating and
+reason, read from the `recommendations` table.*
 
 Example: after User 1 rates *Breaking Bad* 5 ★, it leaves the series list and *Chernobyl* enters
 it marked 🆕, and the rows in `recommendations` change accordingly (shown in the demo video with
 `SELECT * FROM recommendations WHERE user_id = 1`).
+
+### 4.8 Setup and reproduction
+
+The system runs on a single machine. It was built and tested on Windows 11 with Docker Desktop;
+the same commands work on Linux and macOS.
+
+| Component | Version |
+|---|---|
+| PostgreSQL | 16 (Docker image `postgres:16`) |
+| Python | 3.12 |
+| pandas · numpy · scipy | 3.1.1 · 2.5.5 · 1.18.1 |
+| scikit-learn | 1.9.1 |
+| psycopg[binary] · SQLAlchemy | 3.3.9 · 2.1.9 |
+| streamlit · python-dotenv | 1.67.0 · 1.2.4 |
+
+**Step 1: database.** Start PostgreSQL 16 in a container. User, password and database name are
+all `cinematch`; port 5432 is published to the host.
+
+```bash
+docker run -d --name cinematch-db -e POSTGRES_USER=cinematch -e POSTGRES_PASSWORD=cinematch \
+  -e POSTGRES_DB=cinematch -p 5432:5432 postgres:16
+```
+
+After a reboot, start Docker Desktop and run `docker start cinematch-db`.
+
+**Step 2: Python environment and configuration.**
+
+```bash
+git clone https://github.com/CemalSafa/cinematch.git && cd cinematch
+python3.12 -m venv .venv                      # Windows: py -3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt     # Windows: .venv\Scripts\pip install -r requirements.txt
+cp .env.example .env                          # Windows: copy .env.example .env
+```
+
+`.env` holds the only configuration:
+
+```text
+DATABASE_URL=postgresql://cinematch:cinematch@localhost:5432/cinematch
+APP_TZ=Europe/Istanbul
+```
+
+**Step 3: data, schema, models and benchmark.** One script downloads MovieLens and the IMDb
+files, runs the ETL (which also creates the schema), trains the models with write-back and runs
+the benchmark. It rebuilds the database from scratch.
+
+```bash
+bash scripts/run_pipeline.sh                  # Windows: run from Git Bash
+```
+
+The steps can also be run one by one: `python -m src.load_data`, `python -m src.train`,
+`python -m src.benchmark`. The IMDb files are not part of the repository, because their licence
+does not allow redistribution; the script downloads them.
+
+**Step 4: application.**
+
+```bash
+.venv/bin/streamlit run app/streamlit_app.py  # Windows: .venv\Scripts\streamlit run app/streamlit_app.py
+```
+
+The app opens at http://localhost:8501.
 
 ---
 
