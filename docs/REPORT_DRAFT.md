@@ -315,13 +315,211 @@ Attaching series details to *The Matrix* (a movie) fails with
 `EXPLAIN ANALYZE` confirms that the online neighbour query uses `idx_title_sim_similar`
 (Index Scan, 104,357 rows for the most active user).
 
+### 3.6 Where the data is stored
+
+The data exists in two places, with different roles:
+
+| Location | Contents | Role |
+|---|---|---|
+| `data/raw/` on the host (286 MB) | MovieLens CSV files and IMDb TSV files, as downloaded | Read **once** by the ETL; never read again |
+| PostgreSQL 16 database `cinematch` (46 MB) | 11 tables and one view: the cleaned data, the model output and the experiment data | The single source of truth for the models and the app |
+
+PostgreSQL runs in the Docker container `cinematch-db` (image `postgres:16`) and listens on TCP
+port 5432, which is published to the host. Its data directory, `/var/lib/postgresql/data`, is a
+Docker volume, so the data survives stopping, restarting and rebooting the container.
+
+```psql
+$ docker ps --filter name=cinematch-db
+NAMES          IMAGE         STATUS          PORTS
+cinematch-db   postgres:16   Up 36 minutes   0.0.0.0:5432->5432/tcp
+
+$ docker inspect cinematch-db --format '{{range .Mounts}}{{.Type}} -> {{.Destination}}{{end}}'
+volume -> /var/lib/postgresql/data
+```
+
+```psql
+cinematch=# SELECT current_database() AS database, current_user AS owner,
+                   pg_size_pretty(pg_database_size(current_database())) AS size,
+                   split_part(version(), ' ', 2) AS postgres_version;
+ database  |   owner   | size  | postgres_version
+-----------+-----------+-------+------------------
+ cinematch | cinematch | 46 MB | 16.16
+```
+
+The raw files on the host:
+
+```psql
+data/raw/imdb/title.basics.tsv.gz            220.8 MB
+data/raw/imdb/title.episode.tsv.gz            53.2 MB
+data/raw/imdb/title.ratings.tsv.gz             8.4 MB
+data/raw/ml-latest-small/links.csv             0.2 MB
+data/raw/ml-latest-small/movies.csv            0.5 MB
+data/raw/ml-latest-small/ratings.csv           2.4 MB
+```
+
+The raw files are not in the Git repository (`data/raw/` is in `.gitignore`), because the IMDb
+licence does not allow redistribution; `scripts/download_data.sh` fetches them (Section 4.1).
+
+### 3.7 Inspecting the database and its tables
+
+The database can be opened from any terminal with the `psql` client inside the container:
+
+```bash
+docker exec -it cinematch-db psql -U cinematch -d cinematch
+```
+
+`\dt` lists the eleven tables and `\dv` the view:
+
+```psql
+cinematch=# \dt
+                List of relations
+ Schema |        Name        | Type  |   Owner
+--------+--------------------+-------+-----------
+ public | benchmarks         | table | cinematch
+ public | genres             | table | cinematch
+ public | model_runs         | table | cinematch
+ public | ratings            | table | cinematch
+ public | recommendations    | table | cinematch
+ public | series_details     | table | cinematch
+ public | title_genres       | table | cinematch
+ public | title_similarities | table | cinematch
+ public | titles             | table | cinematch
+ public | user_documents     | table | cinematch
+ public | users              | table | cinematch
+(11 rows)
+
+cinematch=# \dv
+ Schema |      Name      | Type |   Owner
+--------+----------------+------+-----------
+ public | title_overview | view | cinematch
+```
+
+The tables fall into three groups: the data (`users`, `titles`, `series_details`, `genres`,
+`title_genres`, `ratings`), the model output written back by the pipeline (`model_runs`,
+`title_similarities`, `recommendations`) and the data-structure experiment (`user_documents`,
+`benchmarks`). Row counts in the running system:
+
+```psql
+cinematch=# SELECT 'ratings' AS table_name, COUNT(*) AS rows FROM ratings UNION ALL ...;
+     table_name     |  rows
+--------------------+--------
+ users              |    610
+ titles             |  12574
+ series_details     |   2919
+ genres             |     27
+ title_genres       |  31925
+ ratings            | 100838
+ user_documents     |    610
+ model_runs         |      1
+ title_similarities | 182500
+ recommendations    |  12200
+ benchmarks         |     10
+```
+
+`ratings` holds the 100,836 MovieLens ratings plus two ratings entered through the app during
+testing, which shows that ratings given in the app are stored in the same table.
+
+`\d` shows the structure of a table: column types, keys, constraints and indexes. The central
+`ratings` table:
+
+```psql
+cinematch=# \d ratings
+                        Table "public.ratings"
+  Column  |           Type           | Collation | Nullable | Default
+----------+--------------------------+-----------+----------+---------
+ user_id  | integer                  |           | not null |
+ title_id | integer                  |           | not null |
+ rating   | numeric(2,1)             |           | not null |
+ rated_at | timestamp with time zone |           | not null | now()
+Indexes:
+    "ratings_pkey" PRIMARY KEY, btree (user_id, title_id)
+    "idx_ratings_title" btree (title_id)
+Check constraints:
+    "ratings_rating_check" CHECK (rating >= 0.5 AND rating <= 5.0)
+Foreign-key constraints:
+    "ratings_title_id_fkey" FOREIGN KEY (title_id) REFERENCES titles(title_id) ON DELETE CASCADE
+    "ratings_user_id_fkey" FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+```
+
+Sample rows from the data tables:
+
+```psql
+cinematch=# SELECT user_id, display_name, is_imported FROM users ORDER BY user_id LIMIT 3;
+ user_id | display_name | is_imported
+---------+--------------+-------------
+       1 | User 1       | t
+       2 | User 2       | t
+       3 | User 3       | t
+
+cinematch=# SELECT title_id, title_type, title, release_year, imdb_id, imdb_rating, data_source
+            FROM titles WHERE title_id IN (1, 2, 356, 1000001) ORDER BY title_id;
+ title_id | title_type |    title     | release_year |  imdb_id  | imdb_rating | data_source
+----------+------------+--------------+--------------+-----------+-------------+-------------
+        1 | movie      | Toy Story    |         1995 | tt0114709 |         8.3 | movielens
+        2 | movie      | Jumanji      |         1995 | tt0113497 |         7.1 | movielens
+      356 | movie      | Forrest Gump |         1994 | tt0109830 |         8.8 | movielens
+  1000001 | series     | Breaking Bad |         2008 | tt0903747 |         9.5 | imdb
+
+cinematch=# SELECT user_id, title_id, rating, rated_at FROM ratings ORDER BY user_id, title_id LIMIT 3;
+ user_id | title_id | rating |        rated_at
+---------+----------+--------+------------------------
+       1 |        1 |    4.0 | 2000-07-30 18:45:03+00
+       1 |        3 |    4.0 | 2000-07-30 18:20:47+00
+       1 |        6 |    4.0 | 2000-07-30 18:37:04+00
+```
+
+Because the tables are normalised, readable answers come from joins. User 1's highest ratings with
+titles, and the movie recommendations the model wrote back for the same user:
+
+```psql
+cinematch=# SELECT t.title, r.rating, r.rated_at::date FROM ratings r JOIN titles t USING (title_id)
+            WHERE r.user_id = 1 ORDER BY r.rating DESC, t.title LIMIT 5;
+             title              | rating |  rated_at
+--------------------------------+--------+------------
+ Adventures of Robin Hood, The  |    5.0 | 2000-07-30
+ Alice in Wonderland            |    5.0 | 2000-07-30
+ All Quiet on the Western Front |    5.0 | 2000-07-30
+ American Beauty                |    5.0 | 2000-07-30
+ American History X             |    5.0 | 2000-07-30
+
+cinematch=# SELECT r.rank, t.title, round(r.score::numeric, 2) AS score, r.source
+            FROM recommendations r JOIN titles t USING (title_id)
+            WHERE r.user_id = 1 AND r.kind = 'movie' ORDER BY r.rank LIMIT 5;
+ rank |                     title                      | score | source
+------+------------------------------------------------+-------+--------
+    1 | Lord of the Rings: The Return of the King, The |  4.61 | online
+    2 | Unforgiven                                     |  4.58 | online
+    3 | Lord of the Rings: The Two Towers, The         |  4.57 | online
+    4 | Snatch                                         |  4.57 | online
+    5 | Snow White and the Seven Dwarfs                |  4.55 | online
+```
+
+The `source` value `online` shows that this user's list was last rewritten by the online scorer
+after a rating in the app (Section 4.6). The same tables can be browsed with any PostgreSQL
+client (pgAdmin, DBeaver) at `localhost:5432` with the credentials from `.env`.
+
 ---
 
 ## 4 Implementation and Setup
 
-### 4.1 Loading the data (ETL)
+### 4.1 Obtaining and loading the data (ETL)
 
-`src/load_data.py` is the only code that reads files.
+The data reaches the database in two steps, and both are scripted.
+
+**Step 1: download.** `scripts/download_data.sh` fetches the public datasets with `curl` and
+skips files that already exist:
+
+| Dataset | Source | Files used |
+|---|---|---|
+| MovieLens *ml-latest-small* [1] | `https://files.grouplens.org/datasets/movielens/ml-latest-small.zip` | `movies.csv`, `links.csv`, `ratings.csv` |
+| IMDb non-commercial datasets [9] | `https://datasets.imdbws.com/` | `title.basics.tsv.gz`, `title.ratings.tsv.gz`, `title.episode.tsv.gz` |
+
+MovieLens supplies the users and their ratings; IMDb supplies title types, genres, runtimes,
+IMDb ratings and vote counts, and the TV series with their seasons and episodes. The two are
+joined on the IMDb id, which MovieLens lists for every movie in `links.csv`.
+
+**Step 2: load.** `src/load_data.py` is the only code that reads files. It reads them with
+pandas, cleans and joins them, and writes them into PostgreSQL:
 
 - `links.csv` is read with `imdbId` as a string so that leading zeros survive (`0114709`);
   otherwise no IMDb id matches.
@@ -346,7 +544,11 @@ SELECT tg.title_id, g.name AS genre FROM title_genres tg JOIN genres g USING (ge
 SELECT user_id, favourite_genres FROM users;
 ```
 
-Fetching all four takes about 0.45 s.
+Fetching all four takes about 0.45 s. No CSV file is involved after the ETL: the queries run
+through psycopg 3 against the database, and their results go straight into pandas DataFrames
+(`pandas.read_sql`). The output travels the opposite way: the pipeline writes it into
+`model_runs`, `title_similarities` and `recommendations` (Section 4.5), and the app and the online
+scorer read and write the same tables (Sections 4.6 and 4.7).
 
 ### 4.3 Pre-processing
 
@@ -497,7 +699,53 @@ does not allow redistribution; the script downloads them.
 .venv/bin/streamlit run app/streamlit_app.py  # Windows: .venv\Scripts\streamlit run app/streamlit_app.py
 ```
 
-The app opens at http://localhost:8501.
+The app opens at http://localhost:8501. `localhost` is the machine the app runs on, so this
+address works only there; for other viewers, the demo video shows the running app.
+
+### 4.9 Starting Docker and checking the data flow from the terminal
+
+Everything in this section is done from a PowerShell terminal in the project folder; no
+graphical tool is needed. The figures are captured from a real session on the test machine, and
+the same session is provided as an animation in `docs/cinematch_docker_dataflow.gif`.
+
+**Starting Docker and the database.** `docker desktop start` starts the Docker engine (after a
+reboot it takes about half a minute; when it is already running, as in Figure 3, it says so), and
+`docker desktop status` confirms it. `docker start cinematch-db` starts the database container.
+Three checks then show that the database is ready: `docker ps` lists the container as *Up* and
+shows port 5432 published to the host, and `pg_isready` reports that PostgreSQL inside the
+container accepts connections.
+
+![Starting Docker and the database container from the terminal](fig_docker_terminal.png)
+
+*Figure 3. Starting Docker and the `cinematch-db` container from PowerShell and checking that
+PostgreSQL is ready. The container is stopped first so that the start can be seen.*
+
+| Command | What it does | Expected result |
+|---|---|---|
+| `docker desktop start` | starts the Docker engine | `Docker Desktop is already running` or a start-up message |
+| `docker desktop status` | shows the engine state | `Status running` |
+| `docker start cinematch-db` | starts the database container | prints the container name |
+| `docker ps --filter name=cinematch-db` | lists the running container | status `Up …`, port `5432->5432/tcp` |
+| `docker exec cinematch-db pg_isready -U cinematch -d cinematch` | asks PostgreSQL whether it accepts connections | `accepting connections` |
+| `docker stop cinematch-db` | stops the container; the data stays on its volume | prints the container name |
+
+**Following the data through the database.** Each step of the data flow in Section 2 leaves rows
+in a table, so the whole flow can be followed with `docker exec … psql` queries. Figure 4 shows
+the input side: the raw files on disk, the tables the ETL filled, and the query the training
+pipeline uses to read its data. Figure 5 shows the output side: the model run with its metrics,
+the item neighbours and the recommendations that the model wrote back, and the feedback loop.
+
+![Data flow, input side](fig_flow_input.png)
+
+*Figure 4. Input side of the data flow: raw files (read once), the loaded tables, and the
+training query, which reads ratings from PostgreSQL instead of a CSV file.*
+
+![Data flow, output side](fig_flow_output.png)
+
+*Figure 5. Output side of the data flow: the active model run with its RMSE and hit rate@10, the
+neighbours of Toy Story in `title_similarities`, User 1's recommendations, and the feedback loop:
+a rating User 1 gave in the app was saved in `ratings` at 12:11:23.072, and the online scorer
+rewrote that user's `recommendations` rows (`source = online`) at 12:11:23.082, 10 ms later.*
 
 ---
 
